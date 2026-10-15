@@ -8,6 +8,7 @@ use crate::api::v1::util::friends::{
     mark_build_input_friends_as_non_retriable,
 };
 use crate::api::v1::util::pagination::PaginateDsl;
+use crate::cleanup;
 use crate::config::Config;
 use crate::db::{Pool, SqliteConnectionWrap};
 use crate::models::{BuildInput, NewBinaryPackage, NewBuildInput, NewQueued, NewSourcePackage};
@@ -29,7 +30,7 @@ use rebuilderd_common::api::v1::{
     BinaryIdentityFilter, BuildStatus, FreshnessFilter, OriginFilter, PackageReport, Page,
     Priority, ResultPage, SourceIdentityFilter, SourcePackageReport,
 };
-use rebuilderd_common::errors::Error;
+use rebuilderd_common::errors::{Error, info};
 
 mod aliases {
     diesel::alias!(crate::schema::rebuilds as r1: RebuildsAlias1, crate::schema::rebuilds as r2: RebuildsAlias2);
@@ -174,6 +175,53 @@ fn drop_unseen_scoped_jobs(
     Ok(())
 }
 
+/// Deletes source packages potentially affected by the given report that were
+/// not seen in the last sync, together with their builds and the logs nothing
+/// else references. Jobs a worker already picked up are deleted as well; the
+/// worker's next ping fails and it abandons the build.
+fn prune_unseen_scoped_packages(
+    connection: &mut SqliteConnection,
+    report: &PackageReport,
+) -> Result<(), Error> {
+    let unseen = source_packages::table
+        .inner_join(build_inputs::table)
+        .filter(source_packages::distribution.is(&report.distribution))
+        .filter(source_packages::release.is(&report.release))
+        .filter(build_inputs::architecture.is(&report.architecture))
+        .filter(source_packages::seen_in_last_sync.is(false))
+        .select(source_packages::id)
+        .distinct()
+        .load::<i32>(connection)
+        .map_err(Error::from)?;
+
+    if unseen.is_empty() {
+        return Ok(());
+    }
+
+    let rebuild_ids = rebuilds::table
+        .inner_join(build_inputs::table)
+        .filter(build_inputs::source_package_id.eq_any(&unseen))
+        .select(rebuilds::id)
+        .load::<i32>(connection)
+        .map_err(Error::from)?;
+    cleanup::delete_rebuilds(connection, &rebuild_ids)?;
+
+    // cascades to build_inputs, binary_packages and queue
+    delete(source_packages::table.filter(source_packages::id.eq_any(&unseen)))
+        .execute(connection)
+        .map_err(Error::from)?;
+
+    info!(
+        "Pruned {} superseded source packages of {} {:?} {}",
+        unseen.len(),
+        report.distribution,
+        report.release,
+        report.architecture
+    );
+
+    Ok(())
+}
+
 #[post("")]
 pub async fn submit_package_report(
     req: HttpRequest,
@@ -280,6 +328,10 @@ pub async fn submit_package_report(
         }
 
         drop_unseen_scoped_jobs(conn.as_mut(), &report)?;
+
+        if report.prune_unseen {
+            prune_unseen_scoped_packages(conn.as_mut(), &report)?;
+        }
 
         Ok::<(), Error>(())
     })?;
