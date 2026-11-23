@@ -1,6 +1,6 @@
 use rand::distr::{Alphanumeric, SampleString};
 use rebuilderd_common::auth;
-use rebuilderd_common::config::{ConfigFile, ScheduleConfig, WorkerConfig};
+use rebuilderd_common::config::{CleanupConfig, ConfigFile, ScheduleConfig, WorkerConfig};
 use rebuilderd_common::errors::*;
 use std::env;
 use std::fs;
@@ -23,6 +23,7 @@ pub struct Config {
     /// Not read from the config file, this is populated from the commandline
     pub pqc_signing_key: PathBuf,
     pub schedule: ScheduleConfig,
+    pub cleanup: CleanupConfig,
 }
 
 pub const DEFAULT_PQC_SIGNING_KEY: &str = "./rebuilderd.pqc.sign.key";
@@ -55,6 +56,7 @@ pub fn from_struct(config: ConfigFile, auth_cookie: String) -> Result<Config> {
             .unwrap_or(true),
         pqc_signing_key: PathBuf::from(DEFAULT_PQC_SIGNING_KEY),
         schedule: config.schedule,
+        cleanup: config.cleanup,
     })
 }
 

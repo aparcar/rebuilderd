@@ -4,6 +4,7 @@ use crate::args::Args;
 use clap::Parser;
 use env_logger::Env;
 use rebuilderd::attestation;
+use rebuilderd::cleanup;
 use rebuilderd::config;
 use rebuilderd::db;
 use rebuilderd_common::errors::*;
@@ -67,6 +68,10 @@ async fn main() -> Result<()> {
             config.pqc_signing_key = args.pqc_signing_key;
             config
         };
+
+        if config.cleanup.is_enabled() {
+            cleanup::spawn(pool.clone(), config.cleanup.clone());
+        }
 
         let (server, address) = rebuilderd::build_server(pool, config, privkey)?;
 
