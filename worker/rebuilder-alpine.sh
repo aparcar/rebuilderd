@@ -57,7 +57,8 @@ echo "commit:    $COMMIT"
 echo "builddate: $BUILDDATE"
 
 WORK=$(mktemp -d)
-trap 'rm -rf "$WORK"' EXIT
+TRUSTED=
+trap 'rm -rf "$WORK" ${TRUSTED:+"$TRUSTED"}' EXIT
 # per-job HOME so the throwaway signing key and abuild.conf don't pile up
 export HOME="$WORK"
 
@@ -72,8 +73,13 @@ git fetch -q --depth 1 --filter=blob:none \
 git sparse-checkout set "$REPO/$ORIGIN"
 git -c advice.detachedHead=false checkout -q FETCH_HEAD
 
-# throwaway key: abuild must sign, the signature is replaced below
+# throwaway key: abuild must sign, the signature is replaced below. Trusted for
+# this job only, since abuild -r ends with `apk index`, which rejects packages
+# signed by unknown keys
 abuild-keygen -a -n
+PUBKEY=$(echo "$HOME"/.abuild/*.rsa.pub)
+TRUSTED=/etc/apk/keys/${PUBKEY##*/}
+cp "$PUBKEY" "$TRUSTED"
 
 cd "$REPO/$ORIGIN"
 SOURCE_DATE_EPOCH="$BUILDDATE" ABUILD_LAST_COMMIT="$COMMIT" PACKAGER="$PACKAGER" \
