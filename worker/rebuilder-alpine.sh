@@ -5,7 +5,9 @@
 # Alpine records no build environment (no .buildinfo). The rebuild takes the
 # aports commit, builddate and packager from the package's .PKGINFO, and the
 # build dependencies the release's repositories carry *now*. A package whose
-# build dependencies changed since the official build comes out BAD.
+# build dependencies changed since the official build comes out BAD. That
+# includes abuild itself, whose version .PKGINFO records: only packages built
+# with the abuild the release ships now can match.
 #
 # A v2 .apk starts with a gzip stream holding Alpine's RSA signature, which a
 # rebuild can't reproduce. Each rebuilt package therefore gets the signature
@@ -15,7 +17,14 @@
 # $1  a published .apk of the job; the worker puts the job's other published
 #     packages in the same directory
 # $2  its URL, .../<release>/<repo>/<arch>/<file>.apk
+#
+# Runs as root (dependency installs, trusting the throwaway key); abuild itself
+# runs as an unprivileged user under fakeroot like on Alpine's builders, which
+# .PKGINFO records ("# using fakeroot version ...").
 set -eu
+# file modes of the checkout end up in the packages; builders use 022
+umask 022
+BUILDER=builder
 
 : "${REBUILDERD_OUTDIR:?must be set}"
 INPUT=$(realpath "$1")
@@ -73,17 +82,29 @@ git fetch -q --depth 1 --filter=blob:none \
 git sparse-checkout set "$REPO/$ORIGIN"
 git -c advice.detachedHead=false checkout -q FETCH_HEAD
 
+# abuild group: may install build dependencies through the setuid abuild-apk
+if ! id "$BUILDER" >/dev/null 2>&1; then
+    adduser -D "$BUILDER"
+    addgroup "$BUILDER" abuild
+fi
+chown -R "$BUILDER" "$WORK"
+# su -p keeps the environment, including HOME=$WORK
+as_builder() {
+    su -p "$BUILDER" -s /bin/sh -c "$1"
+}
+
 # throwaway key: abuild must sign, the signature is replaced below. Trusted for
 # this job only, since abuild -r ends with `apk index`, which rejects packages
 # signed by unknown keys
-abuild-keygen -a -n
+as_builder 'abuild-keygen -a -n'
 PUBKEY=$(echo "$HOME"/.abuild/*.rsa.pub)
 TRUSTED=/etc/apk/keys/${PUBKEY##*/}
 cp "$PUBKEY" "$TRUSTED"
 
 cd "$REPO/$ORIGIN"
-SOURCE_DATE_EPOCH="$BUILDDATE" ABUILD_LAST_COMMIT="$COMMIT" PACKAGER="$PACKAGER" \
-    REPODEST="$WORK/packages" abuild -F -r
+export SOURCE_DATE_EPOCH="$BUILDDATE" ABUILD_LAST_COMMIT="$COMMIT" \
+    PACKAGER="$PACKAGER" REPODEST="$WORK/packages"
+as_builder 'abuild -r'
 
 for apk in "$WORK/packages/$REPO"/*/*.apk; do
     name=${apk##*/}
