@@ -61,8 +61,9 @@ trap 'rm -rf "$WORK"' EXIT
 # per-job HOME so the throwaway signing key and abuild.conf don't pile up
 export HOME="$WORK"
 
-# official builders run the release's current packages too
-apk upgrade --no-cache
+# official builders run the release's current packages too. -U also caches the
+# indexes, which abuild's dependency install reads (--no-cache would not)
+apk upgrade -U
 
 git init -q "$WORK/aports"
 cd "$WORK/aports"
