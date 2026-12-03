@@ -97,7 +97,8 @@ as_builder() {
 # this job only, since abuild -r ends with `apk index`, which rejects packages
 # signed by unknown keys
 as_builder 'abuild-keygen -a -n'
-PUBKEY=$(echo "$HOME"/.abuild/*.rsa.pub)
+# ~/.abuild before abuild 3.18, ~/.config/abuild since
+PUBKEY=$(find "$HOME" -path "$WORK/aports" -prune -o -name '*.rsa.pub' -print)
 TRUSTED=/etc/apk/keys/${PUBKEY##*/}
 cp "$PUBKEY" "$TRUSTED"
 
