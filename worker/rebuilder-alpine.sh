@@ -74,7 +74,7 @@ export HOME="$WORK"
 # official builders run the release's current packages too. -U also caches the
 # indexes, which abuild's dependency install reads (--no-cache would not).
 # `apk add` first drops a pin a previous job left on the toolchain
-apk add -U abuild fakeroot
+apk add -U abuild fakeroot su-exec
 apk upgrade
 
 # .PKGINFO records the abuild and fakeroot versions. With ALPINE_ARCHIVE set (an
@@ -118,9 +118,9 @@ if ! id "$BUILDER" >/dev/null 2>&1; then
     addgroup "$BUILDER" abuild
 fi
 chown -R "$BUILDER" "$WORK"
-# su -p keeps the environment, including HOME=$WORK
+# su-exec keeps the environment but HOME (edge's busybox has no su)
 as_builder() {
-    su -p "$BUILDER" -s /bin/sh -c "$1"
+    su-exec "$BUILDER" env HOME="$WORK" sh -c "$1"
 }
 
 # throwaway key: abuild must sign, the signature is replaced below. Trusted for
