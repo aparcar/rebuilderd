@@ -72,8 +72,38 @@ trap 'rm -rf "$WORK" ${TRUSTED:+"$TRUSTED"}' EXIT
 export HOME="$WORK"
 
 # official builders run the release's current packages too. -U also caches the
-# indexes, which abuild's dependency install reads (--no-cache would not)
-apk upgrade -U
+# indexes, which abuild's dependency install reads (--no-cache would not).
+# `apk add` first drops a pin a previous job left on the toolchain
+apk add -U abuild fakeroot
+apk upgrade
+
+# .PKGINFO records the abuild and fakeroot versions. With ALPINE_ARCHIVE set (an
+# archive of every published version, <archive>/<release>/main/<arch>/<pkgname>/
+# with directory listings), install the version that was published last before
+# builddate.
+# shortcut: pins only abuild and fakeroot, the rest of the toolchain stays
+# current; build against a full snapshot at builddate if compilers differ next.
+# The listing's times are taken as UTC and are when the archive first saw a
+# file, so a version published just before builddate may be missed.
+pin_at_builddate() {
+    url="$ALPINE_ARCHIVE/$RELEASE/main/$ARCH/$1"
+    file=$(wget -qO- "$url/" |
+        sed -nE 's/.*href="([^"]+\.apk)".*class="m">([^<]+)<.*/\2|\1/p' |
+        while IFS='|' read -r seen apk; do
+            t=$(busybox date -u -D '%Y-%b-%d %H:%M:%S' -d "$seen" +%s)
+            if [ "$t" -le "$BUILDDATE" ]; then echo "$t $apk"; fi
+        done | sort -n | tail -n 1 | cut -d' ' -f2)
+    if [ -z "$file" ]; then
+        echo "no $1 in the archive before builddate, keeping the current one" >&2
+        return
+    fi
+    wget -qO "$WORK/$file" "$url/$file"
+    apk add "$WORK/$file"
+}
+if [ -n "${ALPINE_ARCHIVE:-}" ]; then
+    pin_at_builddate abuild
+    pin_at_builddate fakeroot
+fi
 
 git init -q "$WORK/aports"
 cd "$WORK/aports"
