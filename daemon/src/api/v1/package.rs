@@ -1,12 +1,14 @@
 use crate::api::v1::util::auth;
 use crate::api::v1::util::filters::{
-    IntoBinaryIdentityFilter, IntoFilter, IntoOriginFilter, IntoSourceIdentityFilter,
+    IntoBinaryIdentityFilter, IntoFreshnessFilter, IntoOriginFilter, IntoSourceIdentityFilter,
+    binary_component_filter,
 };
 use crate::api::v1::util::friends::{
     build_input_friends, get_largest_retry_count_among_friends, has_queued_friend,
     mark_build_input_friends_as_non_retriable,
 };
 use crate::api::v1::util::pagination::PaginateDsl;
+use crate::cleanup;
 use crate::config::Config;
 use crate::db::{Pool, SqliteConnectionWrap};
 use crate::models::{BuildInput, NewBinaryPackage, NewBuildInput, NewQueued, NewSourcePackage};
@@ -28,7 +30,7 @@ use rebuilderd_common::api::v1::{
     BinaryIdentityFilter, BuildStatus, FreshnessFilter, OriginFilter, PackageReport, Page,
     Priority, ResultPage, SourceIdentityFilter, SourcePackageReport,
 };
-use rebuilderd_common::errors::Error;
+use rebuilderd_common::errors::{Error, info};
 
 mod aliases {
     diesel::alias!(crate::schema::rebuilds as r1: RebuildsAlias1, crate::schema::rebuilds as r2: RebuildsAlias2);
@@ -102,8 +104,8 @@ fn binary_packages_base() -> _ {
             rebuild_artifacts::id.nullable(),
             rebuild_artifacts::diffoscope_log_id.nullable(),
             rebuild_artifacts::attestation_log_id.nullable(),
-            source_packages::last_seen,
-            source_packages::seen_in_last_sync,
+            binary_packages::last_seen,
+            binary_packages::seen_in_last_sync,
         ))
 }
 
@@ -116,27 +118,41 @@ fn mark_scoped_packages_unseen(
     connection: &mut SqliteConnection,
     report: &PackageReport,
 ) -> Result<(), Error> {
-    // mark all packages potentially affected by this report as unseen
-    update(source_packages::table)
+    let source_pkg_id_filter = build_inputs::table
+        .inner_join(
+            sp.on(sp
+                .field(source_packages::id)
+                .is(build_inputs::source_package_id)),
+        )
         .filter(
-            source_packages::id.eq_any(
+            sp.field(source_packages::distribution)
+                .is(&report.distribution),
+        )
+        .filter(sp.field(source_packages::release).is(&report.release))
+        .filter(build_inputs::architecture.is(&report.architecture))
+        .group_by(sp.field(source_packages::id))
+        .select(sp.field(source_packages::id));
+
+    // mark all source packages potentially affected by this report as unseen
+    update(source_packages::table)
+        .filter(source_packages::id.eq_any(source_pkg_id_filter))
+        .set(source_packages::seen_in_last_sync.eq(false))
+        .execute(connection)
+        .map_err(Error::from)?;
+
+    // mark all binary packages potentially affected by this report as unseen
+    update(binary_packages::table)
+        .filter(binary_packages::source_package_id.eq_any(source_pkg_id_filter))
+        // Consulting the build_inputs table is necessary because `libaudit-common_2.6.7-2_all.deb` has architecture `all`,
+        // but is built from `audit_2.6.7-2_amd64.buildinfo`, which has architecture `amd64`
+        .filter(
+            binary_packages::build_input_id.eq_any(
                 build_inputs::table
-                    .inner_join(
-                        sp.on(sp
-                            .field(source_packages::id)
-                            .is(build_inputs::source_package_id)),
-                    )
-                    .filter(
-                        sp.field(source_packages::distribution)
-                            .is(&report.distribution),
-                    )
-                    .filter(sp.field(source_packages::release).is(&report.release))
                     .filter(build_inputs::architecture.is(&report.architecture))
-                    .group_by(sp.field(source_packages::id))
-                    .select(sp.field(source_packages::id)),
+                    .select(build_inputs::id),
             ),
         )
-        .set(source_packages::seen_in_last_sync.eq(false))
+        .set(binary_packages::seen_in_last_sync.eq(false))
         .execute(connection)
         .map_err(Error::from)?;
 
@@ -169,6 +185,66 @@ fn drop_unseen_scoped_jobs(
     )
     .execute(connection)
     .map_err(Error::from)?;
+
+    Ok(())
+}
+
+/// Deletes the build inputs of the report's architecture whose source package
+/// was not seen in the last sync, together with their builds and the logs
+/// nothing else references, and the source packages left without build
+/// inputs. Jobs a worker already picked up are deleted as well; the worker's
+/// next ping fails and it abandons the build.
+fn prune_unseen_scoped_packages(
+    connection: &mut SqliteConnection,
+    report: &PackageReport,
+) -> Result<(), Error> {
+    // only the build inputs of the report's architecture: seen_in_last_sync is
+    // per source package, which may have build inputs of other architectures
+    let (input_ids, unseen): (Vec<i32>, Vec<i32>) = build_inputs::table
+        .inner_join(source_packages::table)
+        .filter(source_packages::distribution.is(&report.distribution))
+        .filter(source_packages::release.is(&report.release))
+        .filter(build_inputs::architecture.is(&report.architecture))
+        .filter(source_packages::seen_in_last_sync.is(false))
+        .select((build_inputs::id, source_packages::id))
+        .load::<(i32, i32)>(connection)
+        .map_err(Error::from)?
+        .into_iter()
+        .unzip();
+
+    if input_ids.is_empty() {
+        return Ok(());
+    }
+
+    let rebuild_ids = rebuilds::table
+        .filter(rebuilds::build_input_id.eq_any(&input_ids))
+        .select(rebuilds::id)
+        .load::<i32>(connection)
+        .map_err(Error::from)?;
+    cleanup::delete_rebuilds(connection, &rebuild_ids)?;
+
+    // cascades to binary_packages and queue
+    delete(build_inputs::table.filter(build_inputs::id.eq_any(&input_ids)))
+        .execute(connection)
+        .map_err(Error::from)?;
+
+    delete(
+        source_packages::table
+            .filter(source_packages::id.eq_any(&unseen))
+            .filter(not(exists(build_inputs::table.filter(
+                build_inputs::source_package_id.eq(source_packages::id),
+            )))),
+    )
+    .execute(connection)
+    .map_err(Error::from)?;
+
+    info!(
+        "Pruned {} superseded build inputs of {} {:?} {}",
+        input_ids.len(),
+        report.distribution,
+        report.release,
+        report.architecture
+    );
 
     Ok(())
 }
@@ -236,6 +312,8 @@ pub async fn submit_package_report(
                     component: artifact_report.component.clone(),
                     architecture: artifact_report.architecture.clone(),
                     artifact_url: artifact_report.url.clone(),
+                    last_seen: now.naive_utc(),
+                    seen_in_last_sync: true,
                 };
 
                 new_binary_package.upsert(conn.as_mut())?;
@@ -279,6 +357,10 @@ pub async fn submit_package_report(
         }
 
         drop_unseen_scoped_jobs(conn.as_mut(), &report)?;
+
+        if report.prune_unseen {
+            prune_unseen_scoped_packages(conn.as_mut(), &report)?;
+        }
 
         Ok::<(), Error>(())
     })?;
@@ -424,7 +506,12 @@ pub async fn get_source_packages(
                 .into_inner()
                 .into_filter(source_packages::name, source_packages::version),
         )
-        .filter(freshness_filter.clone().into_inner().into_filter())
+        .filter(
+            freshness_filter
+                .clone()
+                .into_inner()
+                .into_filter(source_packages::seen_in_last_sync),
+        )
         .paginate(page.into_inner())
         .load::<rebuilderd_common::api::v1::SourcePackage>(connection.as_mut())
         .map_err(Error::from)?;
@@ -442,7 +529,11 @@ pub async fn get_source_packages(
                 .into_inner()
                 .into_filter(source_packages::name, source_packages::version),
         )
-        .filter(freshness_filter.into_inner().into_filter())
+        .filter(
+            freshness_filter
+                .into_inner()
+                .into_filter(source_packages::seen_in_last_sync),
+        )
         .count()
         .get_result::<i64>(connection.as_mut())
         .map_err(Error::from)?;
@@ -486,12 +577,18 @@ pub async fn get_binary_packages(
                 .into_inner()
                 .into_filter(binary_packages::architecture),
         )
+        .filter(binary_component_filter(origin_filter.component.clone()))
         .filter(binary_identity_filter.clone().into_inner().into_filter(
             binary_packages::name,
             binary_packages::version,
             source_packages::name,
         ))
-        .filter(freshness_filter.clone().into_inner().into_filter())
+        .filter(
+            freshness_filter
+                .clone()
+                .into_inner()
+                .into_filter(binary_packages::seen_in_last_sync),
+        )
         .paginate(page.into_inner())
         .load::<rebuilderd_common::api::v1::BinaryPackage>(connection.as_mut())
         .map_err(Error::from)?;
@@ -503,7 +600,12 @@ pub async fn get_binary_packages(
                 .into_inner()
                 .into_filter(binary_packages::architecture),
         )
-        .filter(freshness_filter.into_inner().into_filter())
+        .filter(binary_component_filter(origin_filter.component.clone()))
+        .filter(
+            freshness_filter
+                .into_inner()
+                .into_filter(binary_packages::seen_in_last_sync),
+        )
         .filter(binary_identity_filter.clone().into_inner().into_filter(
             binary_packages::name,
             binary_packages::version,

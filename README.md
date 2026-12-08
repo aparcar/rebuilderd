@@ -45,7 +45,7 @@ afford to.
 | **Arch Linux** | ✔️ supported | ❌ | - | ✔️ | [archlinux-repro](https://github.com/archlinux/archlinux-repro) |
 | **Debian** | ✔️ supported | ✔️ (not working yet) | ❌ | ✔️ | [debrebuild](https://salsa.debian.org/debian/devscripts/-/blob/main/scripts/debrebuild.pl) |
 | **Tails** | 🚀 experimental | ❌ | - | ❌ | [docs](https://tails.boum.org/contribute/build/) ([script](worker/rebuilder-tails.sh)) |
-| **Alpine** | ✨ planned | - | - | - | - |
+| **Alpine** | 🚀 experimental | ✔️ | ✔️ | ✔️ | [abuild](https://gitlab.alpinelinux.org/alpine/abuild) ([script](worker/rebuilder-alpine.sh)) |
 | **Fedora** | 🚀 experimental | ❌ | ❌ | ✔️ | [fedora-repro-build](https://github.com/keszybz/fedora-repro-build/) |
 
 **Docker**: There's a docker-compose example setup in this repository, but not
@@ -270,6 +270,15 @@ cargo run --bin rebuilderd-worker -- \
 ## Dependencies
 
 Debian: pkg-config liblzma-dev libsqlite3-dev libzstd-dev
+
+# AI Policy
+
+Using LLMs for contributions is allowed, but contributors are expected to
+review, understand and personally vouch for the code they submit, regardless of
+which tools they use.
+
+You may disclose AI usage in the PR text, or the Git commit message, but you
+may not credit an AI model as co-author; authorship is reserved for humans.
 
 # Funding
 

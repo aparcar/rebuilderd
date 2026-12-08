@@ -16,6 +16,7 @@ pub async fn sync(http: &http::Client, sync: &PkgsSync) -> Result<Vec<PackageRep
                 release: None,
                 architecture: arch.clone(),
                 packages: Vec::new(),
+                prune_unseen: false,
             };
 
             let mut bases: BTreeMap<_, SourcePackageReport> = BTreeMap::new();
@@ -31,6 +32,10 @@ pub async fn sync(http: &http::Client, sync: &PkgsSync) -> Result<Vec<PackageRep
                 let packages = repomd::fetch_package_index(http, &base_url).await?;
 
                 for pkg in packages {
+                    if pkg.arch != *arch && pkg.arch != "noarch" {
+                        continue;
+                    }
+
                     if !rules::matches(sync, &pkg, component) {
                         continue;
                     }

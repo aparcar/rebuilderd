@@ -52,9 +52,11 @@ pub async fn sync(client: &Client, sync: PkgsSync) -> Result<()> {
 
     let http = http::client()?;
     let mut reports = match method {
+        "alpine" => schedule::alpine::sync(&http, &sync).await?,
         "archlinux" => schedule::archlinux::sync(&http, &sync).await?,
         "debian" => schedule::debian::sync(&http, &sync).await?,
         "fedora" => schedule::fedora::sync(&http, &sync).await?,
+        "openwrt" => schedule::openwrt::sync(&http, &sync).await?,
         "tails" => schedule::tails::sync(&http, &sync).await?,
         unknown => bail!(
             "No integrated sync for {:?}, use --sync-method or `pkgs sync-stdin` instead",
